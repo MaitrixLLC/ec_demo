@@ -19,6 +19,8 @@ union ecdig_entry {
 };
 typedef union ecdig_entry ECDIG;
 
+enum EC_RESULT_CODE { EC_RESULT_CORRECT = 0, EC_RESULT_CORRECTED = 1, EC_RESULT_UNCORRECTED = 2 };
+
 struct ecDigitState {
   int ec_code;      // code for the whole value
   int num_ones;     // number of 0x1 codes, each indicates value is not OK when digit is masked
@@ -40,10 +42,10 @@ struct ecRegisters {
   unsigned short clock_cnt;
 };
 
-enum EC_STATE {EC_OK, NOT_DONE, DEV_OPEN_ERROR, DEV_SEEK_ERR, REG_READ_ERR, ECDIGS_CNT_ERR, DATASUM_CNT_ERR};
+enum EC_STATE {EC_OK, NOT_DONE, DEV_OPEN_ERROR, DEV_SEEK_ERR, REG_READ_ERR, ECDIGS_CNT_ERR, DATASUM_CNT_ERR, DEV_READ_ERR};
 
 void allwrite(int fd, unsigned char *buf, int len);
-void allread(int fd, unsigned char *buf, int len);
+enum EC_STATE allread(int fd, unsigned char *buf, int len);
 void rand_test(void);
 unsigned int lsfr_rng(void);
 void init_regs(void);
@@ -64,7 +66,8 @@ ECDIG *returnECdigs(void);
 struct ecRegisters *getRegPtr(void);
 void reset_rng(void);
 void writeRandtoLUT(void);
-enum EC_STATE readAllInfo(void);
+void configure_prng_injection(int enabled, unsigned int mask);
+enum EC_STATE readAllInfo(int *done);
 void sprint_err_digs_old(char *s, unsigned int err_digs);
 void getECDigCodes(unsigned int err_digs, ECDigState *ecdig_state);
 void sprint_err_digs(char *s, ECDigState *dig_states);  // now uses getECDigCodes parser
@@ -73,6 +76,7 @@ void sprint_err_digs(char *s, ECDigState *dig_states);  // now uses getECDigCode
 #define NUM_BYTES_PER_WORD 4
 #define PROD_NUM 16
 #define BAT_NUM 16
+#define PRNG_MASK_MAX 0xffu
 
 #define CNTRL_ADR 0
 #define BAT_NUM_ADR 1   // these are word addresses

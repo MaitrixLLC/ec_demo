@@ -26,6 +26,25 @@ static unsigned int rng_state = 0x12345678;
 static int gd, gm;    // graphics handles
 struct ecRegisters *Regs = (void *)reg16_mem;
 
+enum { PRNG_ENABLE_ADR = 0x08, PRNG_MASK_ADR = 0x09, RUN_TRIGGER_ADR = 0x0f };
+
+static void write_registers(unsigned int address, unsigned short *words, int count)
+{
+  if(lseek(fd_reg, address * NUM_BYTES_PER_REG, SEEK_SET) < 0) {
+    perror("Failed to seek for FPGA register write");
+    exit(1);
+  }
+  allwrite(fd_reg, (unsigned char *)words, count * NUM_BYTES_PER_REG);
+}
+
+void configure_prng_injection(int enabled, unsigned int mask)
+{
+  unsigned short mask_word = mask & PRNG_MASK_MAX;
+  unsigned short enable_word = enabled ? 1 : 0;
+
+  write_registers(PRNG_MASK_ADR, &mask_word, 1);
+  write_registers(PRNG_ENABLE_ADR, &enable_word, 1);
+}
 
 int main2(int argc, char *argv[]) {
 
@@ -43,6 +62,7 @@ int main2(int argc, char *argv[]) {
   char key;
   char temp[100];
   ECDigState dig_states;  
+  int done = 1;
 
   printf("testing ec a10 demo\r\n");
 
@@ -53,14 +73,17 @@ int main2(int argc, char *argv[]) {
 
   while(1) {
 
-    init_regs();
-    writeRandtoLUT();
-    printf("resetting\r\n");
-    reset();
+    if(done) {
+      init_regs();
+      writeRandtoLUT();
+      configure_prng_injection(0, PRNG_MASK_MAX);
+      printf("resetting\r\n");
+      reset();
+    }
 
     usleep(1000); 
 
-    if(readAllInfo() == EC_OK) {
+    if(readAllInfo(&done) == EC_OK) {
       data_sums_ptr = returnDataSums();
       ecdigits_ptr = returnECdigs();
       printf("                                   9 8 7 6 5 4 3 2 1 0\r\n");
@@ -106,35 +129,27 @@ int main2(int argc, char *argv[]) {
   return 0;
 }
 
-// routine to read all value and 
-enum EC_STATE readAllInfo(void)
+// Report when completion was observed even if reading the results fails.
+enum EC_STATE readAllInfo(int *done)
 {
-unsigned char *data_ptr;
-int ret_code = EC_OK;
-
-    if((ret_code = read_regs(0, &reg16_mem[0], 8)) != EC_OK) {
-      return(ret_code);
+    *done = 0;
+    enum EC_STATE status = read_regs(0, &reg16_mem[0], 8);
+    if(status != EC_OK) {
+      return status;
+    }
+    *done = 1;
+    if(Regs->ecdigs_cnt != 0x10) {
+      return ECDIGS_CNT_ERR;
+    }
+    if(Regs->datafifo_cnt != 0x20) {
+      return DATASUM_CNT_ERR;
     }
 
-    if(Regs->ecdigs_cnt == 0x10) {
-      data_ptr = (void *)returnECdigs();
-      allread(fd_digs, data_ptr, 64);     
+    status = allread(fd_digs, (unsigned char *)returnECdigs(), 64);
+    if(status != EC_OK) {
+      return status;
     }
-    else {
-//    printf("incorrect number of ec digits detected\r\n");
-      return(ECDIGS_CNT_ERR);
-    }
-
-    if(Regs->datafifo_cnt == 0x20) {
-      data_ptr = (void *)returnDataSums();
-      allread(fd_data, data_ptr, 128);
-    }
-    else {
-//    printf("incorrect number of values detected\r\n");
-      return(DATASUM_CNT_ERR);
-    }
-
-    return(ret_code);
+    return allread(fd_data, (unsigned char *)returnDataSums(), 128);
 }
 
 void writeRandtoLUT(void)
@@ -223,16 +238,8 @@ enum EC_STATE openDevFiles(void)
 
 void reset(void)
 {
-
-  if (lseek(fd_reg, 0xf*2, SEEK_SET) < 0) {
-    perror("Failed to seek in reset routine");
-    exit(1);
-  }
-  
-  reg16_mem[0xf] = 1;           // set reset to one
-
-  allwrite(fd_reg, (void *)&reg16_mem[0xf], 1*NUM_BYTES_PER_REG);
-
+  unsigned short trigger = 1;
+  write_registers(RUN_TRIGGER_ADR, &trigger, 1);
 }
 
 // routine to parse the err_digs code and complete the ECDigState structure
@@ -254,7 +261,7 @@ int index;
     if(err_digit == 0) {    // a zero count of 10 means no error
       zero_cntr++;
     }
-    else {            // a ones count of all 0x1's means un-corrected error
+    else if(err_digit == 1) {
       ones_cntr++;
     }
 
@@ -500,15 +507,18 @@ enum EC_STATE read_regs(unsigned int reg_adr, unsigned short *reg_buf, int num_r
     exit(1);
   }
 
-  allread(fd_reg, (unsigned char *)&reg_buf[reg_adr], 2*num_regs);
+  enum EC_STATE status = allread(fd_reg, (unsigned char *)&reg_buf[reg_adr], 2*num_regs);
+  if(status != EC_OK) {
+    return status;
+  }
 
   if(reg_buf[2] != 0x1234) {
-    printf("register read incorrect value\r\n");
+    fprintf(stderr, "FPGA register signature mismatch (expected 0x1234, got 0x%04x).\n",
+            (unsigned int)reg_buf[2]);
     return(REG_READ_ERR);
   }
 
   if((reg_buf[0] & 0x01) != 0x01) {
-    printf("ec demo not ready\r\n");
     return(NOT_DONE);
   }
 
@@ -519,21 +529,12 @@ enum EC_STATE read_regs(unsigned int reg_adr, unsigned short *reg_buf, int num_r
 
 void init_regs(void)
 {
-int reg_adr;
-
-  reg16_mem[CNTRL_ADR] = 0;           // set to one for quick test
-  reg16_mem[BAT_NUM_ADR] = BAT_NUM;
-  reg16_mem[PROD_NUM_ADR] = PROD_NUM;   
-  reg16_mem[0xf] = 0;
-  reg_adr = CNTRL_ADR;
-
-  if (lseek(fd_reg, reg_adr, SEEK_SET) < 0) {
-    perror("Failed to seek in register init");
-    exit(1);
-  }
-
-  allwrite(fd_reg, (void *)&reg16_mem[CNTRL_ADR], 16*NUM_BYTES_PER_REG);
-
+  unsigned short config[] = {
+    [CNTRL_ADR] = 0,
+    [BAT_NUM_ADR] = BAT_NUM,
+    [PROD_NUM_ADR] = PROD_NUM,
+  };
+  write_registers(CNTRL_ADR, config, sizeof(config) / sizeof(config[0]));
 }
 
 void randomize_buf_A(void)
@@ -581,29 +582,11 @@ num_bats = 0;
 
 void set_lut_select(unsigned short select_val)
 {
-
-
-  if (lseek(fd_reg, CNTRL_ADR, SEEK_SET) < 0) {
-    perror("Failed to seek in set_lut_select");
-    exit(1);
-  }
-
-  if(!select_val) {
-    reg16_mem[CNTRL_ADR] &= 0xfffe;       // clear the lut_select bit
-
-  }
-  else if(select_val == 1) {
-
-    reg16_mem[CNTRL_ADR] |= 1;           // set lut_select bit to one 
-
-  }
-  else {
+  if(select_val > 1) {
     printf("illegal value in lut_select routine\r\n");
     exit(1);
   }
-
-  allwrite(fd_reg, (void *)&reg16_mem[CNTRL_ADR], 1*NUM_BYTES_PER_REG);
-
+  write_registers(CNTRL_ADR, &select_val, 1);
 }
 
 // transfers the LUT values into the hardware LUTs
@@ -682,39 +665,30 @@ void allwrite(int fd, unsigned char *buf, int len) {
 }
 
 
-void allread(int fd, unsigned char *buf, int len) {
-int rc, cnt;
-int attempts = 0;
+enum EC_STATE allread(int fd, unsigned char *buf, int len) {
+  int received = 0;
 
-cnt = 0;
+  while(received < len) {
+    ssize_t rc = read(fd, buf + received, len - received);
 
-  while(cnt != len) {
-    rc = read(fd, buf, len);
-
-    if((rc < 0) && (errno == EINTR)) 
+    if(rc < 0 && errno == EINTR)
       continue;
 
     if (rc < 0) {
-      perror("allread failed to read\r\n");
+      perror("Xillybus read failed");
+      return DEV_READ_ERR;
     }
 
     if (rc == 0) {
-      fprintf(stderr, "Reached read EOF. \n");
-      exit(0);
-    }
-    else {
-      cnt += rc;
+      fprintf(stderr, "Xillybus read ended early on fd %d (%d of %d bytes).\n",
+              fd, received, len);
+      return DEV_READ_ERR;
     }
 
-    attempts += 1;
-    if(attempts > 2) break;
-
+    received += rc;
   }
 
-  if(cnt != len) {
-    printf("allread failed at fd=%d with only %d read\r\n", fd, cnt);
-  }
-
+  return EC_OK;
 }
 
 

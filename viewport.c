@@ -20,6 +20,8 @@
 #define CLOCK_SPEC_FREQ 380.0
 #define CLOCK_CHANGE_PERCENT 1
 #define PAUSED_CLOCK_POLL_MS 100
+#define DONE_POLL_INTERVAL_US 1000
+#define DONE_MAX_CHECKS 10
 #define PLL_LOCK_MASK 0x0002u
 #define RESULT_COUNT 16
 
@@ -76,7 +78,15 @@ static ShapeAttr reverse;
 static ShapeAttr pcie;
 static ecStats stats_accum = {0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0.0, 0};
 static int single_step_mode;
+static int prng_injection_enabled;
+static unsigned int prng_mask = PRNG_MASK_MAX;
+static int run_pending;
+static int done_timeout_reported;
 static enum EC_STATE read_status = NOT_DONE;
+static unsigned long long corrected_error_count;
+static unsigned long long uncorrectable_error_count;
+static unsigned long long done_timeout_count;
+static unsigned long long signature_error_count;
 static ECDigState result_digits[RESULT_COUNT];
 static unsigned short displayed_clock_count;
 
@@ -211,6 +221,25 @@ void processNormalKeys(unsigned char key, int x, int y)
   }
   else if(key == 's' || key == 'S') {
     single_step_mode = !single_step_mode;
+    glutPostRedisplay();
+  }
+  else if(key == 'c' || key == 'C') {
+    corrected_error_count = 0;
+    uncorrectable_error_count = 0;
+    done_timeout_count = 0;
+    signature_error_count = 0;
+    glutPostRedisplay();
+  }
+  else if(key == 'i' || key == 'I') {
+    prng_injection_enabled = !prng_injection_enabled;
+    glutPostRedisplay();
+  }
+  else if(key == '[') {
+    prng_mask >>= 1;
+    glutPostRedisplay();
+  }
+  else if(key == ']') {
+    prng_mask = ((prng_mask << 1) | 1u) & PRNG_MASK_MAX;
     glutPostRedisplay();
   }
   else if(single_step_mode && (key == ' ' || key == '\r')) {
@@ -436,14 +465,46 @@ char temp[100];
 
 static void draw_command_menu(void)
 {
-  drawBox(50, 560, 455, 755, grey);
-  drawText(65, 594, single_step_mode ? "Mode: Single step" : "Mode: Continuous",
-           GLUT_BITMAP_HELVETICA_12, white);
-  drawText(65, 638, single_step_mode ? "S: Resume running" : "S: Enter single step",
-           GLUT_BITMAP_HELVETICA_12, white);
-  drawText(65, 682, "Space / Enter: Run one step", GLUT_BITMAP_HELVETICA_10,
-           single_step_mode ? white : lt_white);
-  drawText(65, 726, "Esc: Quit", GLUT_BITMAP_HELVETICA_12, white);
+  char counter[48];
+  float *mode_color = single_step_mode ? yellow : lt_green;
+  float *step_color = single_step_mode ? white : lt_white;
+
+  drawBox(50, 545, 455, 922, grey);
+  drawBox(50, 545, 57, 922, mode_color);
+  drawText(68, 573, single_step_mode ? "Mode: Single step" : "Mode: Continuous",
+           GLUT_BITMAP_HELVETICA_12, mode_color);
+  snprintf(counter, sizeof(counter), "Corrected errors: %llu", corrected_error_count);
+  drawText(68, 602, counter, GLUT_BITMAP_HELVETICA_10,
+           corrected_error_count ? yellow : white);
+  snprintf(counter, sizeof(counter), "Uncorrectable errors: %llu", uncorrectable_error_count);
+  drawText(68, 632, counter, GLUT_BITMAP_HELVETICA_10,
+           uncorrectable_error_count ? lt_red : white);
+  snprintf(counter, sizeof(counter), "Done bit timeouts: %llu", done_timeout_count);
+  drawText(68, 662, counter, GLUT_BITMAP_HELVETICA_10,
+           done_timeout_count ? yellow : white);
+  snprintf(counter, sizeof(counter), "0x1234 read errors: %llu", signature_error_count);
+  drawText(68, 692, counter, GLUT_BITMAP_HELVETICA_10,
+           signature_error_count ? lt_red : white);
+  drawLine(68, 702, 437, 702, 1.0, lt_grey);
+
+  drawText(68, 728, "S", GLUT_BITMAP_HELVETICA_10, yellow);
+  drawText(233, 728, single_step_mode ? "Resume running" : "Enter single step",
+           GLUT_BITMAP_HELVETICA_10, white);
+  drawText(68, 758, "Space / Enter", GLUT_BITMAP_HELVETICA_10,
+           single_step_mode ? yellow : lt_white);
+  drawText(233, 758, "Run one step", GLUT_BITMAP_HELVETICA_10, step_color);
+  drawText(68, 788, "C", GLUT_BITMAP_HELVETICA_10, yellow);
+  drawText(233, 788, "Clear counters", GLUT_BITMAP_HELVETICA_10, white);
+  snprintf(counter, sizeof(counter), "Next PRNG: %s  Mask: 0x%02X",
+           prng_injection_enabled ? "On" : "Off", prng_mask);
+  drawText(68, 818, counter, GLUT_BITMAP_HELVETICA_10,
+           prng_injection_enabled ? lt_green : lt_white);
+  drawText(68, 848, "I", GLUT_BITMAP_HELVETICA_10, yellow);
+  drawText(233, 848, "Toggle injection", GLUT_BITMAP_HELVETICA_10, white);
+  drawText(68, 878, "[ / ]", GLUT_BITMAP_HELVETICA_10, yellow);
+  drawText(233, 878, "More / less often", GLUT_BITMAP_HELVETICA_10, white);
+  drawText(68, 908, "Esc", GLUT_BITMAP_HELVETICA_10, yellow);
+  drawText(233, 908, "Quit", GLUT_BITMAP_HELVETICA_10, white);
 }
 
 void display() {
@@ -481,18 +542,17 @@ void display() {
     for(i=0; i<RESULT_COUNT; i++) {
       ECDigState *ecdig_state = &result_digits[i];
       sprintf(sval, "data_sums[%x] = %8x.%08x : ", i, data_sums_ptr[i].word32[1], data_sums_ptr[i].word32[0]);
-      if(ecdig_state->num_zeroes == 10) {
-        drawFixedText(500, 400+(i*35), width, sval, GLUT_BITMAP_HELVETICA_18, green);
+      float *result_color = red;
+      if(ecdig_state->ec_code == EC_RESULT_CORRECT) {
+        result_color = green;
       }
-      else if(ecdig_state->num_ones == 10) {
-        drawFixedText(500, 400+(i*35), width, sval, GLUT_BITMAP_HELVETICA_18, red);
-        sprint_err_digs(temp, ecdig_state);
-        drawFixedText(925, 400+(i*35), width, temp, GLUT_BITMAP_HELVETICA_18, red);        
+      else if(ecdig_state->ec_code == EC_RESULT_CORRECTED) {
+        result_color = yellow;
       }
-      else {
-        drawFixedText(500, 400+(i*35), width, sval, GLUT_BITMAP_HELVETICA_18, yellow);
+      drawFixedText(500, 400+(i*35), width, sval, GLUT_BITMAP_HELVETICA_18, result_color);
+      if(ecdig_state->ec_code != EC_RESULT_CORRECT) {
         sprint_err_digs(temp, ecdig_state);
-        drawFixedText(925, 400+(i*35), width, temp, GLUT_BITMAP_HELVETICA_18, yellow);        
+        drawFixedText(925, 400+(i*35), width, temp, GLUT_BITMAP_HELVETICA_18, result_color);
       }
 
       sprintf(temp, "code: %x", ecdig_state->ec_code);
@@ -538,30 +598,50 @@ void reshape(GLsizei width, GLsizei height) {  // GLsizei for non-negative integ
 static void run_demo_once(void)
 {
   ecStats stats = {0};
+  int done = 0;
 
-  init_regs();
-  writeRandtoLUT();
-  reset();
-  usleep(1000);
+  if(!run_pending) {
+    init_regs();
+    writeRandtoLUT();
+    configure_prng_injection(prng_injection_enabled, prng_mask);
+    reset();
+    done_timeout_reported = 0;
+  }
 
-  read_status = readAllInfo();
+  // Recheck the same run. readAllInfo only reads the FIFOs after done is high.
+  for(int check = 0; check < DONE_MAX_CHECKS; check++) {
+    usleep(DONE_POLL_INTERVAL_US);
+    read_status = readAllInfo(&done);
+    if(read_status != NOT_DONE) {
+      break;
+    }
+  }
+  run_pending = !done;
   displayed_clock_count = getRegPtr()->clock_cnt;
   if(read_status == EC_OK) {
     const ECDIG *raw_digits = returnECdigs();
     for(int i = 0; i < RESULT_COUNT; i++) {
       getECDigCodes(raw_digits[i].ecdig, &result_digits[i]);
       switch(result_digits[i].ec_code) {
-        case 0: stats.num_correct++; break;
-        case 1: stats.num_corrected++; break;
-        case 2: stats.num_uncorrected++; break;
+        case EC_RESULT_CORRECT: stats.num_correct++; break;
+        case EC_RESULT_CORRECTED: stats.num_corrected++; break;
+        case EC_RESULT_UNCORRECTED: stats.num_uncorrected++; break;
         default: stats.num_errors++; break;
       }
     }
+    corrected_error_count += stats.num_corrected;
+    uncorrectable_error_count += stats.num_uncorrected;
     stats.num_samples = RESULT_COUNT;
     update_ec_percentage(&stats, 256);
   }
-  else {
-    printf("Error detected\r\n");
+  else if(read_status == NOT_DONE && !done_timeout_reported) {
+    done_timeout_count++;
+    done_timeout_reported = 1;
+    fprintf(stderr, "FPGA done bit stayed low for all %d checks after reset (flags=0x%04x).\n",
+            DONE_MAX_CHECKS, (unsigned int)getRegPtr()->flags);
+  }
+  else if(read_status == REG_READ_ERR) {
+    signature_error_count++;
   }
 
   display();
@@ -598,9 +678,10 @@ void myTimerFunc(int flag)
 int main(int argc, char** argv) {
 
   if(openDevFiles() != EC_OK) {
-    printf("error opening Xillybus device files\r\n");
-    exit(1);
+    return EXIT_FAILURE;
   }
+  puts("PCIe FPGA detected. Opened all four Xillybus device files.");
+  fflush(stdout);
 
   initShapes();                  // init my shapes structures
   glutInit(&argc, argv);          // Initialize GLUT
