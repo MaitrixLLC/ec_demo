@@ -12,7 +12,7 @@ an OpenGL window.
 | FPGA development board | Altera Arria 10 GX development kit **DK-DEV-10AX115S-A**. The board's ×8 edge connector is **J22**. Install the PC's 12 V auxiliary power connection at **J4** as described in the board guide. [DigiKey listing](https://www.digikey.com/en/products/detail/altera/DK-DEV-10AX115S-A/5404248) · [Altera board overview](https://docs.altera.com/r/docs/683526/current/arria-10-gx-fpga-development-kit-user-guide/board-overview) |
 | FMC breakout | Xilinx **HW-FMC-105-DEBUG** (XM105). Its underside **J17** mates with the FPGA board's FMC port. The clock input used here is the breakout's **J9 SMA jack**. [Xilinx UG537, clock connections](https://docs.amd.com/api/khub/documents/sOrhMRMI~J_O_QXUJ4Gxqw/content#page=27) |
 | Clock source | Function generator, coax, and an SMC adapter assembly with a mating SMA plug at the XM105 end. Match the generator end of the assembly to your instrument. |
-| FPGA image | The matching Arria 10 EC/Xillybus demo bitstream from the FPGA project. For JTAG loading, use Quartus Prime Programmer and the board's onboard USB programming interface. This repository builds the host program. [FPGA project](https://github.com/MaitrixLLC/ec_demo_rtl) · [Demo register reference](Arria-10%20Demo%20Register%20Reference.docx) |
+| FPGA image and programmer | The included Arria 10 EC/Xillybus bitstream, [`module_tests.sof`](module_tests.sof), plus Quartus Prime Programmer and a JTAG download cable. The board also provides an onboard FPGA Download Cable II interface at **J3**, which connects over micro-USB. [FPGA project](https://github.com/MaitrixLLC/ec_demo_rtl) · [Demo register reference](Arria-10%20Demo%20Register%20Reference.docx) |
 
 ## Wire and configure the hardware
 
@@ -28,15 +28,29 @@ an OpenGL window.
    `CLK1_M2C_P` to FMC pin **G2**. Leave the companion **J10** jack
    unconnected for this single-ended setup.
    [Xilinx UG537, Table 1-14](https://docs.amd.com/api/khub/documents/sOrhMRMI~J_O_QXUJ4Gxqw/content#page=27)
-3. Power the system and load the matching EC demo image if it is not already
-   configured. For JTAG loading, connect the programming USB cable to the
-   FPGA board's **J3**, select the board's download cable in Quartus Prime
-   Programmer, and program the Arria 10 with the demo `.sof`.
-   [Altera FPGA configuration guide](https://docs.altera.com/r/docs/683526/current/arria-10-gx-fpga-development-kit-user-guide/configuring-the-fpga-using-programmer)
+3. Power the system and [program the Arria 10 over JTAG](#program-the-fpga-over-jtag)
+   if the demo image is not already loaded.
 4. Set the generator's frequency, amplitude, offset, and load setting for the
    demo's clock input and the FPGA image's input standard, then enable its output.
    Check for **PLL LOCKED** when the GUI is running. The generator supplies
    the demo PLL reference through FMC. The PC supplies the PCIe link separately.
+
+### Program the FPGA over JTAG
+
+1. With the board powered on, connect a JTAG download cable. To use the
+   onboard FPGA Download Cable II, connect the programming PC to the FPGA
+   board's micro-USB port **J3**.
+2. Open **Quartus Prime Programmer**. In **Hardware Setup**, select the
+   download cable, then set the mode to **JTAG**.
+3. Click **Auto Detect** and select the Arria 10 device in the JTAG chain.
+   Click **Change File** and choose [`module_tests.sof`](module_tests.sof)
+   from the root of this repository.
+4. Check **Program/Configure** for the FPGA and click **Start**. Wait for
+   progress to reach **100%**, then check that Linux sees the PCIe endpoint.
+   If needed, follow [After reprogramming the FPGA](#after-reprogramming-the-fpga).
+
+The `.sof` configures the FPGA's volatile memory. Reload it after a power cycle
+if the board boots a different image from flash. [Altera FPGA configuration guide](https://docs.altera.com/r/docs/683526/current/arria-10-gx-fpga-development-kit-user-guide/configuring-the-fpga-using-programmer)
 
 ## Compile on Ubuntu
 
